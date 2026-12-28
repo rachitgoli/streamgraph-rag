@@ -1,5 +1,6 @@
 # Sized for a MacBook Air (M3): two containers, capped memory.
 # Redpanda over Kafka — same API, far smaller footprint.
+# Images are multi-arch (linux/arm64 on Apple Silicon).
 services:
   redpanda:
     image: redpandadata/redpanda:latest
@@ -14,12 +15,21 @@ services:
     ports:
       - "9092:9092"
     mem_limit: 768m
+    healthcheck:
+      # rpk cluster health exits 0 even when unhealthy; require the Healthy line.
+      test: ["CMD-SHELL", "rpk cluster health | grep -Eq 'Healthy:[[:space:]]+true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
 
   postgres:
     image: pgvector/pgvector:pg16
     environment:
       POSTGRES_DB: streamgraph
       POSTGRES_USER: streamgraph
+      # Must match the password in .env.example DATABASE_URL.
+      # Applied only on first volume init; changing it later needs `docker compose down -v`.
       POSTGRES_PASSWORD: streamgraph-local-only
     ports:
       - "5432:5432"
@@ -27,6 +37,12 @@ services:
       - pgdata:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U streamgraph -d streamgraph"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
 
 volumes:
   pgdata:

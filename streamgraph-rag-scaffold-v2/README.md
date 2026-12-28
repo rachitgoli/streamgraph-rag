@@ -43,10 +43,12 @@ APIs, no cloud account, no GPU required locally.
 ```bash
 cp .env.example .env        # local defaults, no API key needed
 docker compose up -d        # Redpanda + Postgres/pgvector
+make smoke                  # produce/consume one message + pgvector query
 make install                # Python deps in a venv
 make simulate               # stream synthetic events
 make serve                  # query API on :8000
 ```
+
 
 ## Cost
 
