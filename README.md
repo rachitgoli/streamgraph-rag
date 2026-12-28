@@ -50,14 +50,6 @@ make serve                  # query API on :8000
 ```
 
 
-## Cost
-
-$0 beyond local hardware. Infrastructure is local Docker, embeddings are
-local MiniLM (~100MB, fast on Apple Silicon), the default generator is a
-deterministic mock that composes cited answers from retrieved context
-(optional local Ollama backend; no paid API), and graph-model training
-runs on free Colab/Kaggle GPU.
-
 ## Status
 
 Scaffold. Milestones in [docs/MILESTONES.md](docs/MILESTONES.md).
