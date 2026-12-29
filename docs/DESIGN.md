@@ -6,7 +6,8 @@
 
 ## Problem
 
-Static RAG goes stale the moment the world changes. Rebuilding a knowledge
+Static RAG goes stale the moment the world changes. In investment real estate,
+prices, listing status, rents and ownership change constantly. Rebuilding a knowledge
 graph in batch is simple but slow and wasteful. StreamGraph maintains the
 graph incrementally from an event stream and answers questions over the
 current state, with citations to the events that support each answer.
@@ -15,10 +16,11 @@ current state, with citations to the events that support each answer.
 
 1. **Ingestion** — Redpanda (Kafka API, single binary, low memory — chosen
    over Kafka for laptop-class hardware; same client API, so the design
-   transfers). Topic `raw-events`, keyed by entity ID for partition affinity.
+   transfers). Topic `raw-events`, keyed by property ID so one property's
+   events stay in order.
 2. **Stream processor** — consumes events, deduplicates, resolves entities,
-   upserts entities/edges, embeds entity text locally (MiniLM).
-3. **Storage** — Postgres with pgvector. Entities and edges as tables
+   upserts entities, edges and facts, embeds entity text locally (MiniLM).
+3. **Storage** — Postgres with pgvector. Entities, edges and facts as tables
    (edge-table modeling, not a graph DB) so traversal is explicit SQL and
    the modeling tradeoffs are visible in the code.
 4. **Query path** — hybrid retrieval: pgvector similarity to seed entities,
@@ -32,7 +34,7 @@ current state, with citations to the events that support each answer.
 ## Key decisions to make and defend
 
 ### Partitioning
-- Key by [entity ID / tenant / ?]. What breaks if one entity is hot?
+- Key by property ID. What breaks if one entity is hot?
   (This is your GEICO hot-partition story, sanitized — write it here.)
 
 ### Delivery semantics
@@ -42,14 +44,32 @@ current state, with citations to the events that support each answer.
   than that go to [dead-letter topic / applied with a `late` flag].
 
 ### Entity resolution
-- Same entity under variant names: [exact-match on normalized name first,
+- Same entity under variant names (an LLC spelled two ways, one address
+  formatted two ways): [exact-match on normalized name first,
   embedding-similarity merge above threshold ?]. False merges are worse
   than duplicates — say why, and how the eval catches them.
 
 ### Graph schema
-- `entities(id, type, name, embedding, updated_at)`
+- `entities(id, type, name, embedding, updated_at)` — types: property, owner,
+  neighborhood, school, agent.
 - `edges(src, dst, relation, event_id, valid_from, valid_to)` — temporal
-  edges so "what was true last week?" is answerable. [Keep or cut?]
+  edges so "who owned this last year?" is answerable. Kept: ownership changes
+  on every sale.
+- `facts(entity_id, attribute, value, event_id, valid_from)` — price, rent,
+  status, assessed value and permits. Append-only, so each value can be cited
+  and history is never overwritten. Current value = latest `valid_from`.
+
+| Edge | Created by | Closed by |
+|---|---|---|
+| Owner `OWNS` Property | `tax_assessed` (owner of record), sale | next change of owner |
+| Property `IN` Neighborhood, `NEAR` School | `tax_assessed`, `listing_created` | never |
+| Agent `LISTED` Property | `listing_created` | sale or relisting |
+| Owner `CO_INVESTS_WITH` Owner | sale with several buyers | never |
+
+At most one open edge exists per (src, relation, dst), so repeated records
+don't pile up. The mapping from events to graph writes is one function,
+`apply_event` in `src/processor/mappings.py`; delivery handling knows nothing
+about the domain.
 
 ### Retrieval
 - Hybrid: vector seeds + traversal. Why neither alone is enough.
@@ -61,6 +81,47 @@ current state, with citations to the events that support each answer.
   local (mock default / optional Ollama), so the whole system runs at $0.
   This is an architecture decision, not a budget compromise — state it
   that way.
+
+## Plugging in real data
+
+**Why the data is synthetic.** MLS data is paywalled and licensed, scraping
+listing sites violates their terms of service, and paid data APIs don't fit a
+$0 budget. Synthetic data also has ground truth: we know each owner's hidden
+strategy, so we can check what link prediction learns. The limit: good results
+here show the system can learn planted structure, not that it predicts real
+investors.
+
+**The seam.** The simulator is just a producer. A real feed replaces it with an
+adapter that writes the same `Event` JSON (`src/schema.py`) to `raw-events`,
+keyed by property ID. The processor and storage stay as they are.
+
+| Source | Events it would supply |
+|---|---|
+| MLS feed (e.g. RESO Web API, license required) | `listing_created`, `price_changed`, `status_changed`, `rent_listed`, `rent_changed` |
+| ATTOM (paid API) | `tax_assessed`, sales, `permit_filed` |
+| County records (access and format vary by county) | `tax_assessed` from the assessor roll, sales from deeds, `permit_filed` |
+
+**What an adapter has to do**
+- Build a stable `event_id` from source, record ID and revision, so pulling the
+  same record again is deduplicated.
+- Use one property ID across sources (county parcel ID), mapping MLS addresses
+  to it.
+- Turn periodic snapshots into one event per change.
+- Resolve owner name variants before they become separate nodes.
+
+**What would have to change**
+- **Lateness.** County records arrive days or weeks after the date they
+  describe. With `event_time` set to that date and a 5 minute watermark, they
+  would be dead-lettered. Either set `event_time` to when the source published
+  the record and add an effective-date field (not in the schema yet), or give
+  each source its own topic and processor with its own `--allowed-lateness`.
+- **Ordering across sources.** An older sale that arrives after a newer one is
+  recorded as history. Listing edges and statuses still assume events for one
+  property arrive roughly in order.
+- **Co-investors.** Two buyers on a deed may be a married couple, so
+  `CO_INVESTS_WITH` would need filtering.
+- **Privacy and licensing.** Real owner names are personal data, and each
+  source limits what may be stored and shown.
 
 ## Failure modes
 

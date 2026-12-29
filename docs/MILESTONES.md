@@ -10,8 +10,8 @@ the tests. Don't merge anything you couldn't explain on a whiteboard.
 ## Phase 1 — Dec 28–Jan 1: infra + streaming core (Steps 1–4)
 - [ ] Step 1: `make smoke` — Redpanda + Postgres/pgvector boot, produce/
       consume one message, pgvector query, PASS/FAIL printed
-- [ ] Step 2: seeded event simulator (~5% dupes, ~2% late, latent
-      interest clusters so the graph has learnable structure)
+- [ ] Step 2: seeded event simulator (~5% dupes, ~2% late, latent owner
+      strategies so the graph has learnable structure)
 - [ ] Step 3: processor — dedup ledger, idempotent upsert, DLQ for late
       events, offsets committed only after the DB transaction
 - [ ] Step 4: traversal-only neighborhood API with event citations

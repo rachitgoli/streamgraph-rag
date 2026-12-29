@@ -1,12 +1,13 @@
 # streamgraph-rag
 
-A real-time streaming GraphRAG system: live events flow through Redpanda
-(Kafka API) into a stateful processor that incrementally maintains a
-knowledge graph (entities + edges in Postgres/pgvector). Hybrid retrieval
-— vector search to find entities, graph traversal to pull their
-neighborhood — feeds a generator that answers with citations back to
-specific events. A trained GraphSAGE link-prediction model runs on the
-same live graph for predicted links and entity resolution.
+A real-time streaming GraphRAG system for investment real estate: live
+listing, sale, rent, tax and permit events flow through Redpanda (Kafka API)
+into a stateful processor that incrementally maintains a knowledge graph
+(entities, edges and facts in Postgres/pgvector). Hybrid retrieval — vector
+search to find entities, graph traversal to pull their neighborhood — feeds
+a generator that answers with citations back to specific events. A trained
+GraphSAGE link-prediction model runs on the same live graph for predicted
+links and entity resolution.
 
 Ask a question, inject new events, ask again — the answer changes.
 
@@ -17,13 +18,28 @@ treats the graph as a streaming materialized view: effectively-once
 ingestion with dedup, late-event handling, incremental entity resolution,
 and an eval harness that measures retrieval quality as the graph evolves.
 
+## Domain
+
+| Nodes | Edges |
+|---|---|
+| Property, Owner (person or LLC), Neighborhood, School, Agent | Owner `OWNS` Property · Property `IN` Neighborhood · Property `NEAR` School · Agent `LISTED` Property · Owner `CO_INVESTS_WITH` Owner |
+
+Events: `tax_assessed`, `listing_created`, `price_changed`, `status_changed`
+(active / pending / sold), `rent_listed`, `rent_changed`, `permit_filed`.
+
+**The data is synthetic.** A seeded simulator generates a Northern Virginia
+market (Ashburn, Reston, Herndon, Sterling, Leesburg, Centreville, Chantilly,
+Fairfax) with landlords, flippers and owner-occupants. Every address, name,
+school and price is invented; prices are not market statistics. See
+[Plugging in real data](docs/DESIGN.md#plugging-in-real-data).
+
 ## Architecture
 
 ```
 event simulator ──► Redpanda topic: raw-events
                          │
                          ▼
-                   stream processor ──► Postgres (entities, edges, pgvector)
+                   stream processor ──► Postgres (entities, edges, facts, pgvector)
                          │                     │
                          └──► dead-letter       ├──► hybrid retrieval ──► generator
                               topic             │    (vector + traversal)   (mock default,
@@ -45,9 +61,13 @@ cp .env.example .env        # local defaults, no API key needed
 docker compose up -d        # Redpanda + Postgres/pgvector
 make smoke                  # produce/consume one message + pgvector query
 make install                # Python deps in a venv
+make process                # consume events into the graph (own terminal)
 make simulate               # stream synthetic events
 make serve                  # query API on :8000
 ```
+
+If your database holds data from the earlier e-commerce version, reset it
+first (this deletes all local data): `docker compose down -v && make up`.
 
 
 ## Status

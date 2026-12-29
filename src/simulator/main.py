@@ -4,7 +4,7 @@
     python -m src.simulator.main --dry-run --rate 0 --count 20
 
 The rate only paces delivery; it never changes which events are produced.
-Messages are keyed by entity_id, so one entity's events share a partition.
+Messages are keyed by property id, so one property's events stay in order.
 """
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ class KafkaSink:
             try:
                 self.producer.produce(
                     self.topic,
-                    key=event.entity_id,
+                    key=event.property_ref.id,
                     value=event.to_json(),
                     on_delivery=self._on_delivery,
                 )
@@ -102,7 +102,7 @@ def _non_negative(kind: type) -> Callable[[str], float]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     defaults = SimConfig()
-    parser = argparse.ArgumentParser(description="Stream simulated e-commerce events.")
+    parser = argparse.ArgumentParser(description="Stream simulated real estate events.")
     parser.add_argument("--seed", type=int, default=defaults.seed)
     parser.add_argument("--rate", type=_non_negative(float), default=50.0, help="events per second, 0 = unlimited")
     parser.add_argument("--count", type=_non_negative(int), default=5000, help="deliveries to send, 0 = run until Ctrl-C")
@@ -132,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
                 stats["sent"] += 1
                 stats["duplicate"] += delivery.is_duplicate
                 stats["late"] += delivery.is_late
-                stats[delivery.event.relation] += 1
+                stats[delivery.event.event_type] += 1
         except KeyboardInterrupt:
             print("interrupted, flushing", file=sys.stderr)
         sink.close()

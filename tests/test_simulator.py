@@ -8,16 +8,18 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import timedelta
-from itertools import combinations, islice
+from itertools import islice
 from pathlib import Path
+from statistics import median
 
 import pytest
 
-from src.schema import Event
+from src.processor.mappings import validate
+from src.schema import EVENT_TYPES, STATUSES, Event
 from src.simulator.generator import (
-    BOUGHT, CATEGORIES, CLUSTER_CATEGORIES, FOLLOWS, MADE_BY, REVIEWED, SimConfig, Simulator,
+    FLIPPER, LANDLORD, NEIGHBORHOODS, OCCUPANT, SimConfig, Simulator, median_price,
 )
 from src.simulator.main import pace
 
@@ -30,7 +32,8 @@ def deliveries(n=N, **config):
 
 
 def true_events(n=N, **config):
-    return list(islice(Simulator(SimConfig(**config)).events(), n))
+    sim = Simulator(SimConfig(**config))
+    return list(islice(sim.events(), n)), sim.world
 
 
 @pytest.fixture(scope="module")
@@ -39,8 +42,12 @@ def stream():
 
 
 @pytest.fixture(scope="module")
-def events():
+def history():
     return true_events()
+
+
+def is_sale(e):
+    return e.event_type == "status_changed" and e.status == "sold"
 
 
 # --- determinism ---
@@ -50,26 +57,27 @@ def test_same_seed_gives_identical_stream(stream):
 
 
 def test_different_seeds_differ():
-    a, b = true_events(1000, seed=1), true_events(1000, seed=2)
+    a, _ = true_events(2000, seed=1)
+    b, _ = true_events(2000, seed=2)
     assert not {e.event_id for e in a} & {e.event_id for e in b}
-    assert [(e.entity_id, e.target_id) for e in a] != [(e.entity_id, e.target_id) for e in b]
+    assert [e.property_ref for e in a] != [e.property_ref for e in b]
 
 
 def test_identical_output_across_processes():
-    """Catches dependence on set order, which varies with PYTHONHASHSEED."""
+    """Catches dependence on set order or hash(), which vary with PYTHONHASHSEED."""
     def run(hash_seed):
         return subprocess.run(
-            [sys.executable, "-m", "src.simulator.main", "--dry-run", "--rate", "0", "--count", "2000"],
+            [sys.executable, "-m", "src.simulator.main", "--dry-run", "--rate", "0", "--count", "3000"],
             cwd=ROOT, env={**os.environ, "PYTHONHASHSEED": hash_seed},
             capture_output=True, text=True, check=True,
         ).stdout
     first = run("1")
-    assert len(first.splitlines()) == 2000
+    assert len(first.splitlines()) == 3000
     assert first == run("2")
 
 
-def test_fault_rates_do_not_change_the_true_events(events):
-    assert true_events(duplicate_rate=0.3, late_rate=0.3) == events
+def test_fault_rates_do_not_change_the_true_events(history):
+    assert true_events(duplicate_rate=0.3, late_rate=0.3)[0] == history[0]
 
 
 # --- duplicates and late events ---
@@ -88,117 +96,198 @@ def test_duplicate_rate_and_identical_copies(stream):
 
 
 def test_late_rate_measured_the_way_a_processor_would(stream):
-    """Lateness comes from a watermark on event_time, not from the flag."""
+    """Dedup first, then a watermark on event_time. No peeking at the flag."""
     allowed = timedelta(minutes=5)
+    applied = set()
     newest = stream[0].event.event_time
     late = 0
     for d in stream:
+        if d.event.event_id in applied:
+            continue
         is_late = newest - d.event.event_time > allowed
         assert is_late == d.is_late
         late += is_late
-        newest = max(newest, d.event.event_time)
+        if not is_late:
+            applied.add(d.event.event_id)
+            newest = max(newest, d.event.event_time)
     assert late / len(stream) == pytest.approx(0.02, abs=0.004)
 
 
-def test_faults_can_be_switched_off(events):
-    clean = deliveries(duplicate_rate=0, late_rate=0)
-    assert [d.event for d in clean] == events
+def test_faults_can_be_switched_off(history):
+    assert [d.event for d in deliveries(duplicate_rate=0, late_rate=0)] == history[0]
 
 
-# --- domain rules ---
+# --- the stream is well formed ---
 
-def test_relations_have_the_right_endpoint_types(events):
-    expected = {
-        BOUGHT: ("user", "product"),
-        MADE_BY: ("product", "brand"),
-        REVIEWED: ("user", "product"),
-        FOLLOWS: ("user", "user"),
-    }
-    assert {e.relation for e in events} == set(expected)
-    assert all((e.entity_type, e.target_type) == expected[e.relation] for e in events)
-
-
-def test_events_are_causally_consistent(events):
-    """Known products only, reviews after purchase, no self or repeat follows."""
-    made, bought, reviewed, follows = set(), set(), set(), set()
-    previous = SimConfig().start_time
+def test_every_event_is_valid_and_round_trips(history):
+    events, _ = history
+    assert {e.event_type for e in events} == set(EVENT_TYPES)
+    assert {e.status for e in events if e.status} == set(STATUSES)
     for e in events:
-        assert e.event_time >= previous
-        previous = e.event_time
-        pair = (e.entity_id, e.target_id)
-        if e.relation == MADE_BY:
-            made.add(e.entity_id)
-        elif e.relation == BOUGHT:
-            assert e.target_id in made
-            bought.add(pair)
-        elif e.relation == REVIEWED:
-            assert pair in bought and pair not in reviewed
-            reviewed.add(pair)
-        else:
-            assert e.entity_id != e.target_id and pair not in follows
-            follows.add(pair)
-
-
-def test_entity_names_are_unique():
-    world = Simulator().world
-    names = [e.name for e in world.users + world.products + world.brands]
-    assert len(names) == len(set(names))
-
-
-def test_event_json_round_trip(events):
-    for e in events[:500]:
+        validate(e)
+    for e in events[:2000]:
         assert Event.from_json(e.to_json()) == e
 
 
-# --- learnable structure ---
+def test_events_are_causally_consistent(history):
+    events, world = history
+    owners, listing, status, previous = {}, {}, {}, None
+    for i, e in enumerate(events):
+        assert previous is None or e.event_time >= previous
+        previous = e.event_time
+        pid = e.property_ref.id
+        if i < len(world.properties):
+            assert e.event_type == "tax_assessed" and pid not in owners
+            owners[pid] = e.owners
+        elif e.event_type == "tax_assessed":
+            assert e.owners == owners[pid]
+        elif e.event_type == "listing_created":
+            assert pid not in listing
+            listing[pid], status[pid] = e.amount, "active"
+        elif e.event_type == "price_changed":
+            assert status[pid] == "active" and e.amount < listing[pid]
+            listing[pid] = e.amount
+        elif e.event_type == "status_changed":
+            assert pid in listing and e.status != status[pid]
+            status[pid] = e.status
+            if e.status == "sold":
+                assert e.amount <= listing.pop(pid)
+                assert not {o.id for o in e.owners} & {o.id for o in owners[pid]}
+                owners[pid] = e.owners
+        elif e.event_type in ("rent_listed", "rent_changed"):
+            assert world.strategy[owners[pid][0].id] == LANDLORD
 
-def purchase_lift(events, world):
-    """Purchases per preferred category over purchases per other category."""
-    inside = outside = 0
-    for e in events:
-        if e.relation == BOUGHT:
-            preferred = CLUSTER_CATEGORIES[world.user_cluster[e.entity_id]]
-            if world.product_category[e.target_id] in preferred:
-                inside += 1
+
+def test_names_and_ids_are_unique(history):
+    events, world = history
+    assert len({p.ref.name for p in world.properties}) == len(world.properties)
+    owners = {o.id: o.name for e in events for o in e.owners}
+    assert len(set(owners.values())) == len(owners)
+
+
+def test_prices_differ_by_neighborhood(history):
+    events, world = history
+    ratio = defaultdict(list)
+    for e in events[:len(world.properties)]:  # county roll: one assessment each
+        ratio[e.neighborhood.name].append(e.amount)
+    typical = {hood: median(amounts) for hood, amounts in ratio.items()}
+    assert set(typical) == set(NEIGHBORHOODS)
+    assert typical["Fairfax"] > 1.2 * typical["Centreville"]
+    # Within a neighborhood and type, market values centre on its median.
+    for hood in NEIGHBORHOODS:
+        values = [p.value / median_price(hood, p.property_type) for p in world.properties if p.neighborhood == hood]
+        assert median(values) == pytest.approx(1.0, abs=0.08)
+
+
+# --- owner strategies ---
+
+def sales_by(events, world, strategy):
+    return [(e, o) for e in events if is_sale(e) for o in e.owners if world.strategy[o.id] == strategy]
+
+
+def home_lift(events, world):
+    """Landlord and flipper purchases per home area over purchases per other area."""
+    home_rate, other_rate, count = 0.0, 0.0, 0
+    for strategy in (LANDLORD, FLIPPER):
+        for e, owner in sales_by(events, world, strategy):
+            homes = world.homes[owner.id]
+            if world.property_by_id[e.property_ref.id].neighborhood in homes:
+                home_rate += 1 / len(homes)
             else:
-                outside += 1
-    n_preferred = len(CLUSTER_CATEGORIES[0])
-    return (inside / n_preferred) / (outside / (len(CATEGORIES) - n_preferred))
+                other_rate += 1 / (len(NEIGHBORHOODS) - len(homes))
+            count += 1
+    assert count > 500
+    return home_rate / other_rate
 
 
-def test_same_cluster_purchase_rate_far_exceeds_cross_cluster(events):
-    # Expected: (0.85 / 2) / (0.15 / 8), about 22.7
-    assert purchase_lift(events, Simulator().world) > 15
+def test_investors_buy_in_their_home_neighborhoods(history):
+    # Partners tag along outside their own areas, so this is below the pure 0.9.
+    assert home_lift(*history) > 10
 
 
-def test_no_affinity_means_no_structure():
-    """Negative control: at chance affinity the lift disappears."""
-    cfg = {"purchase_affinity": 0.2}
-    lift = purchase_lift(true_events(**cfg), Simulator(SimConfig(**cfg)).world)
-    assert lift == pytest.approx(1.0, abs=0.15)
+def test_no_home_affinity_means_no_neighborhood_signal():
+    """Negative control: the lift comes from affinity, not from the setup."""
+    assert home_lift(*true_events(home_affinity=0, co_invest_rate=0)) == pytest.approx(1.0, abs=0.2)
 
 
-def test_structure_is_visible_from_edges_alone(events):
-    """Same-cluster users share far more purchased products: the
-    common-neighbours signal that link prediction relies on."""
-    cluster = Simulator().world.user_cluster
-    baskets = defaultdict(set)
+def test_next_purchase_follows_existing_holdings(history):
+    """The link-prediction signal, using only the past: investors mostly buy
+    where they have bought or held property before."""
+    events, world = history
+    held: dict[str, set[str]] = defaultdict(set)
+    hits = total = 0
     for e in events:
-        if e.relation == BOUGHT:
-            baskets[e.entity_id].add(e.target_id)
-    shared = {True: [0, 0], False: [0, 0]}
-    for a, b in combinations(baskets, 2):
-        totals = shared[cluster[a] == cluster[b]]
-        totals[0] += len(baskets[a] & baskets[b])
-        totals[1] += 1
-    same, cross = (total / pairs for total, pairs in (shared[True], shared[False]))
-    assert same > 3 * cross
+        if not e.owners:
+            continue
+        hood = world.property_by_id[e.property_ref.id].neighborhood
+        for owner in e.owners:
+            if is_sale(e) and world.strategy[owner.id] != OCCUPANT and held[owner.id]:
+                hits += hood in held[owner.id]
+                total += 1
+            held[owner.id].add(hood)
+    # Picking a neighborhood at random would match the 2-3 held ones ~30% of the time.
+    assert total > 500 and hits / total > 0.75
 
 
-def test_follows_are_mostly_within_cluster(events):
-    cluster = Simulator().world.user_cluster
-    same = [cluster[e.entity_id] == cluster[e.target_id] for e in events if e.relation == FOLLOWS]
-    assert sum(same) / len(same) == pytest.approx(0.80, abs=0.03)
+def test_landlords_accumulate_rentals_in_two_or_three_neighborhoods(history):
+    events, world = history
+    current = {}
+    for e in events:
+        if e.owners:
+            current[e.property_ref.id] = e.owners
+    holdings = defaultdict(list)
+    for pid, owners in current.items():
+        for o in owners:
+            if world.strategy[o.id] == LANDLORD:
+                holdings[o.id].append(world.property_by_id[pid].neighborhood)
+    assert all(2 <= len(world.homes[o.id]) <= 3 for o in world.landlords)
+    assert median(len(h) for h in holdings.values()) >= 5
+    inside = sum(hood in world.homes[o] for o, hoods in holdings.items() for hood in hoods)
+    assert inside / sum(len(h) for h in holdings.values()) > 0.8
+
+
+def test_flippers_buy_below_median_and_relist_higher_within_months(history):
+    events, world = history
+    bought = {}  # property -> flip in progress
+    relisted = []
+    for e in events:
+        pid = e.property_ref.id
+        if is_sale(e) and world.strategy[e.owners[0].id] == FLIPPER:
+            prop = world.property_by_id[pid]
+            assert e.amount < median_price(prop.neighborhood, prop.property_type)
+            bought[pid] = [e, False]
+        elif pid in bought and e.event_type == "permit_filed":
+            bought[pid][1] = True
+        elif pid in bought and e.event_type == "listing_created":
+            purchase, permitted = bought.pop(pid)
+            assert permitted and e.amount > purchase.amount
+            relisted.append((e.event_time - purchase.event_time).days)
+    assert len(relisted) > 300
+    assert 45 <= min(relisted) and max(relisted) <= 180
+
+
+def test_owner_occupants_buy_once(history):
+    events, world = history
+    purchases = Counter(o.id for _, o in sales_by(events, world, OCCUPANT))
+    assert purchases and max(purchases.values()) == 1
+    initial = {o.id for e in events[:len(world.properties)] for o in e.owners if world.strategy[o.id] == OCCUPANT}
+    assert not initial & set(purchases)
+
+
+def test_co_investments_are_between_regular_partners(history):
+    events, world = history
+    joint = [e for e in events if is_sale(e) and len(e.owners) == 2]
+    assert len(joint) > 50
+    for e in joint:
+        first, second = e.owners
+        assert world.partner[first.id] == second
+        assert world.strategy[first.id] == world.strategy[second.id] != OCCUPANT
+
+
+def test_latent_strategy_is_never_emitted(history):
+    events, _ = history
+    wire = "".join(e.to_json() for e in events[:3000]).lower()
+    assert not any(word in wire for word in (LANDLORD, FLIPPER, OCCUPANT, "strategy"))
 
 
 # --- pacing and config ---
@@ -223,9 +312,10 @@ def test_pace_zero_never_sleeps():
 @pytest.mark.parametrize("bad", [
     {"late_rate": 1.0},
     {"duplicate_rate": 0.9},
-    {"purchase_affinity": 1.5},
-    {"n_brands": 3},
-    {"late_min_s": 60.0},
+    {"home_affinity": 1.5},
+    {"n_landlords": 3},
+    {"n_properties": 2},
+    {"late_min_s": 0},
 ])
 def test_invalid_config_is_rejected(bad):
     with pytest.raises(ValueError):
