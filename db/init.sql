@@ -8,6 +8,9 @@ CREATE TABLE IF NOT EXISTS entities (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- The text that was embedded. ALTER, so databases created earlier get it too.
+ALTER TABLE entities ADD COLUMN IF NOT EXISTS description TEXT;
+
 CREATE TABLE IF NOT EXISTS edges (
     src         TEXT NOT NULL REFERENCES entities(id),
     dst         TEXT NOT NULL REFERENCES entities(id),

@@ -9,7 +9,9 @@ from pathlib import Path
 import psycopg
 from psycopg.types.json import Jsonb
 
-from src.processor.mappings import OWNS
+from src.api.queries import current_facts  # one definition of "current value"
+from src.embeddings import to_pgvector
+from src.processor.mappings import IN, NEAR, OWNS
 from src.processor.processor import RejectedByStore
 
 SCHEMA_SQL = Path(__file__).resolve().parents[2] / "db" / "init.sql"
@@ -135,6 +137,71 @@ class PostgresTransaction:
             {"entity": entity_id, "attribute": attribute, "value": Jsonb(value),
              "event": event_id, "at": at, "once": once},
         )
+
+    def property_summary(self, property_id: str) -> dict:
+        """Current state of one property, including this transaction's writes."""
+        self.cur.execute(
+            "SELECT p.name,"
+            " (SELECT n.name FROM edges i JOIN entities n ON n.id = i.dst"
+            "  WHERE i.src = p.id AND i.relation = %(in)s AND i.valid_to IS NULL ORDER BY n.id LIMIT 1),"
+            " ARRAY(SELECT s.name FROM edges x JOIN entities s ON s.id = x.dst"
+            "  WHERE x.src = p.id AND x.relation = %(near)s AND x.valid_to IS NULL ORDER BY s.name),"
+            " ARRAY(SELECT k.value #>> '{}' FROM edges o JOIN LATERAL ("
+            "   SELECT value FROM facts WHERE entity_id = o.src AND attribute = 'kind'"
+            "   ORDER BY valid_from DESC LIMIT 1) k ON true"
+            "  WHERE o.dst = p.id AND o.relation = %(owns)s AND o.valid_to IS NULL ORDER BY 1)"
+            " FROM entities p WHERE p.id = %(id)s",
+            {"id": property_id, "in": IN, "near": NEAR, "owns": OWNS},
+        )
+        address, neighborhood, schools, owner_kinds = self.cur.fetchone()
+        return {
+            "address": address,
+            "neighborhood": neighborhood,
+            "schools": schools,
+            "owner_kinds": owner_kinds,
+            "facts": current_facts(self.cur.connection, [property_id])[property_id],
+        }
+
+    def neighborhood_summary(self, neighborhood_id: str) -> dict:
+        self.cur.execute(
+            "WITH homes AS (SELECT src AS id FROM edges"
+            "  WHERE dst = %(id)s AND relation = %(in)s AND valid_to IS NULL)"
+            " SELECT n.name,"
+            " ARRAY(SELECT value #>> '{}' FROM facts"
+            "  WHERE attribute = 'property_type' AND entity_id IN (SELECT id FROM homes)"
+            "  GROUP BY 1 ORDER BY count(*) DESC, 1),"
+            " (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY (latest.value #>> '{}')::bigint) FROM ("
+            "   SELECT DISTINCT ON (entity_id) value FROM facts"
+            "   WHERE attribute = 'assessed_value' AND entity_id IN (SELECT id FROM homes)"
+            "   ORDER BY entity_id, valid_from DESC, event_id DESC) latest),"
+            " ARRAY(SELECT DISTINCT s.name FROM edges x JOIN entities s ON s.id = x.dst"
+            "  WHERE x.relation = %(near)s AND x.valid_to IS NULL AND x.src IN (SELECT id FROM homes)"
+            "  ORDER BY s.name)"
+            " FROM entities n WHERE n.id = %(id)s",
+            {"id": neighborhood_id, "in": IN, "near": NEAR},
+        )
+        name, property_types, median_assessed, schools = self.cur.fetchone()
+        return {"name": name, "property_types": property_types,
+                "median_assessed": median_assessed, "schools": schools}
+
+    def embedded_description(self, entity_id: str) -> str | None:
+        """The text behind the stored vector, or None if there is no vector."""
+        self.cur.execute(
+            "SELECT description FROM entities WHERE id = %s AND embedding IS NOT NULL", (entity_id,))
+        row = self.cur.fetchone()
+        return row[0] if row else None
+
+    def save_embedding(self, entity_id: str, description: str, vector: list[float]) -> None:
+        self.cur.execute(
+            "UPDATE entities SET description = %s, embedding = %s::vector WHERE id = %s",
+            (description, to_pgvector(vector), entity_id),
+        )
+
+    def unembedded(self, limit: int) -> list[tuple[str, str]]:
+        self.cur.execute(
+            "SELECT id, type FROM entities WHERE type IN ('property', 'neighborhood') AND embedding IS NULL"
+            " ORDER BY id LIMIT %s", (limit,))
+        return self.cur.fetchall()
 
     def advance_watermark(self, topic: str, partition: int, event_time: datetime) -> None:
         self.cur.execute(

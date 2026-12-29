@@ -16,9 +16,13 @@ For each message:
 1. Parse. Unreadable messages go to the dead-letter topic.
 2. BEGIN. Claim `event_id` in the ledger. Already there: duplicate, no-op.
 3. If the event is behind the watermark: ROLLBACK and dead-letter it.
-4. Write the event's entities, edges and facts (mappings.py), advance the
-   watermark. COMMIT.
+4. Write the event's entities, edges and facts (mappings.py), re-embed any
+   description they changed (describe.py), advance the watermark. COMMIT.
 5. Commit the Kafka offset.
+
+Embedding happens inside the transaction, so a vector never describes state
+that was rolled back, and a redelivered event embeds nothing. The price is
+throughput: model time is spent while row locks are held.
 
 Crashes
 -------
@@ -58,6 +62,8 @@ from contextlib import AbstractContextManager
 from datetime import datetime, timedelta
 from typing import Protocol
 
+from src.embeddings import Embedder
+from src.processor.describe import refresh_embeddings
 from src.processor.mappings import apply_event, validate
 from src.schema import Event
 
@@ -93,6 +99,20 @@ class Transaction(Protocol):
 
     def advance_watermark(self, topic: str, partition: int, event_time: datetime) -> None: ...
 
+    # The rest are used only when the processor has an embedder.
+
+    def property_summary(self, property_id: str) -> dict: ...
+
+    def neighborhood_summary(self, neighborhood_id: str) -> dict: ...
+
+    def embedded_description(self, entity_id: str) -> str | None:
+        """The text behind the stored vector, or None if there is no vector."""
+
+    def save_embedding(self, entity_id: str, description: str, vector: list[float]) -> None: ...
+
+    def unembedded(self, limit: int) -> list[tuple[str, str]]:
+        """(id, type) of entities that should have a vector and do not."""
+
 
 class Store(Protocol):
     def transaction(self) -> AbstractContextManager[Transaction]:
@@ -124,11 +144,13 @@ class Processor:
         store: Store,
         dead_letters: DeadLetterSink,
         allowed_lateness: timedelta = DEFAULT_LATENESS,
+        embedder: Embedder | None = None,  # None: graph only, no vectors
     ) -> None:
         self.consumer = consumer
         self.store = store
         self.dead_letters = dead_letters
         self.allowed_lateness = allowed_lateness
+        self.embedder = embedder
         self.stats: Counter[str] = Counter()
 
     def handle(self, msg) -> str:
@@ -183,6 +205,8 @@ class Processor:
                     f"{self.allowed_lateness.total_seconds():g}s behind {newest.isoformat()}"
                 )
             apply_event(tx, event)
+            if self.embedder is not None:
+                refresh_embeddings(tx, event, self.embedder)
             tx.advance_watermark(topic, partition, event.event_time)
         return True
 

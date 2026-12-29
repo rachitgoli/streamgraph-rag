@@ -72,8 +72,22 @@ don't pile up. The mapping from events to graph writes is one function,
 about the domain.
 
 ### Retrieval
-- Hybrid: vector seeds + traversal. Why neither alone is enough.
-- Context budget: [top-k seeds, max nodes, token cap] and how you chose.
+- Hybrid (`src/api/retrieval.py`): vector search picks seed properties, then a
+  fixed two-hop traversal adds each owner's other homes, recent same-type sales
+  in the neighborhood, and the seed's price history.
+- Neither alone is enough. Descriptions carry no ownership, so vector search
+  cannot find "the same LLC's other homes"; traversal cannot find a similar
+  home that no edge connects. `tests/test_retrieval.py` shows both.
+- Every fact in the context pack cites an `event_id` and says whether it is
+  current or history.
+- Context budget: 5 seeds, 5 portfolio homes per owner, 5 comps per seed, 10
+  history values per seed; truncation is reported. [Token cap: set in Step 6;
+  tune the rest against recall@k in Step 7.]
+- Vectors are built from current state and written in the event's transaction,
+  so they never disagree with the graph. The cost is ingest throughput; an
+  async embedding worker would trade that consistency for speed.
+- Known weakness: similarity follows place and property type much better than
+  status, rent, owner kind or numbers. Those want filters, not vectors.
 
 ### Embeddings: local, not API
 - Per-event API calls in the ingestion path don't scale and cost per event.

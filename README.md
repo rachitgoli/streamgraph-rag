@@ -89,6 +89,20 @@ Every edge and value carries the `event_id` that produced it. Traversal stops
 at neighborhoods, schools and agents so hubs don't pull in the whole graph,
 and `max_nodes` (default 100) caps the response; `truncated` says when it did.
 
+## Hybrid retrieval
+
+The processor embeds each property's description and each neighborhood's
+profile with MiniLM, locally. The first `make process` downloads the model
+(about 90 MB) and embeds anything already in the graph.
+
+```bash
+.venv/bin/python -m src.api.retrieval "rented townhouse in Reston with a new deck"
+```
+
+This prints a context pack: vector search picks seed properties, traversal adds
+their owners' portfolios, neighborhood comps and price history, and every fact
+cites the `event_id` behind it. No answer is generated yet.
+
 ## Status
 
 Scaffold. Milestones in [docs/MILESTONES.md](docs/MILESTONES.md).

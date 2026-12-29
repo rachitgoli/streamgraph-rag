@@ -13,6 +13,8 @@ import sys
 from datetime import timedelta
 
 from src.config import DEFAULT_DATABASE_URL, database_url
+from src.embeddings import MiniLM
+from src.processor.describe import backfill
 from src.processor.processor import DEFAULT_LATENESS, Processor
 from src.processor.store import LegacyData, PostgresStore
 
@@ -96,6 +98,10 @@ def main(argv: list[str] | None = None) -> int:
     except LegacyData as exc:
         logging.error("%s", exc)
         return 1
+    embedder = MiniLM()
+    missing = backfill(store, embedder)
+    if missing:
+        logging.info("embedded %d entities that had no vector", missing)
     ensure_topics(args.bootstrap, [args.topic, args.dlq_topic])
     consumer = Consumer({
         "bootstrap.servers": args.bootstrap,
@@ -106,7 +112,8 @@ def main(argv: list[str] | None = None) -> int:
         "session.timeout.ms": 10_000,
     })
     dead_letters = KafkaDeadLetters(Producer({"bootstrap.servers": args.bootstrap}), args.dlq_topic)
-    processor = Processor(consumer, store, dead_letters, timedelta(seconds=args.allowed_lateness))
+    lateness = timedelta(seconds=args.allowed_lateness)
+    processor = Processor(consumer, store, dead_letters, lateness, embedder=embedder)
     consumer.subscribe([args.topic])
     logging.info("consuming %s, dead letters go to %s", args.topic, args.dlq_topic)
     try:
