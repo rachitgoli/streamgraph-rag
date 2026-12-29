@@ -81,8 +81,17 @@ about the domain.
 - Every fact in the context pack cites an `event_id` and says whether it is
   current or history.
 - Context budget: 5 seeds, 5 portfolio homes per owner, 5 comps per seed, 10
-  history values per seed; truncation is reported. [Token cap: set in Step 6;
-  tune the rest against recall@k in Step 7.]
+  history values per seed; truncation is reported. The optional model never
+  sees the whole pack, only the mock's cited answer (4,096 token context).
+  [Tune the limits against recall@k in Step 7.]
+- Questions with checkable conditions (price cut, window, owner kind, rental
+  count, owner name) skip vector search and run as exact graph queries. A
+  similarity search cannot count rentals or tell a cut from a raise. The
+  conditions come from fixed rules (`src/api/question.py`), and the response
+  says what was understood.
+- The mock generator is the default because its claims come straight from
+  cited facts. llama3.2 passed citation checks while calling near matches exact
+  matches, so it now only rewords exact results.
 - Vectors are built from current state and written in the event's transaction,
   so they never disagree with the graph. The cost is ingest throughput; an
   async embedding worker would trade that consistency for speed.
@@ -142,7 +151,8 @@ keyed by property ID. The processor and storage stay as they are.
 - Processor crash mid-batch → replay from last committed offset; idempotent
   upserts make replay safe. [Test this; link the test.]
 - Poison event → dead-letter topic after [n] retries, never blocks partition.
-- Generator unavailable → retrieval-only mode returns ranked entities + citations.
+- Generator unavailable, or its citations or amounts don't match the evidence →
+  the mock answer is returned with a warning (`tests/test_ask.py`).
 
 ## What breaks at 100x
 

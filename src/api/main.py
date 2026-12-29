@@ -1,18 +1,22 @@
-"""Property graph API: traversal only, no embeddings or generation yet.
+"""Property graph API: graph queries and cited answers.
 
     make serve      # http://localhost:8000/docs
 """
 from __future__ import annotations
 
 from collections.abc import Iterator
+from functools import lru_cache
 from typing import Literal
 
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
-from src.api import queries
+from src.api import generator as generators
+from src.api import queries, retrieval
 from src.config import database_url
+from src.embeddings import Embedder, MiniLM
 
 app = FastAPI(title="StreamGraph property graph")
 
@@ -39,6 +43,51 @@ def _found(result: dict | None, what: str) -> dict:
     if result is None:
         raise HTTPException(404, f"{what} not found")
     return result
+
+
+@lru_cache(maxsize=1)
+def _minilm() -> MiniLM:
+    return MiniLM()
+
+
+class _LazyMiniLM:
+    """Loads the model on the first question that needs vector search."""
+
+    def encode(self, texts):
+        return _minilm().encode(texts)
+
+
+def get_embedder() -> Embedder:
+    return _LazyMiniLM()
+
+
+def get_generator() -> generators.Generator:
+    return generators.make_generator()
+
+
+class Question(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+
+
+@app.post("/ask")
+def ask(
+    body: Question,
+    conn: psycopg.Connection = Depends(connection),
+    embedder: Embedder = Depends(get_embedder),
+    generator: generators.Generator = Depends(get_generator),
+) -> dict:
+    pack = retrieval.context_for(conn, embedder, body.question)
+    result = generators.answer(generator, pack)
+    return {
+        "question": body.question,
+        "answer": result.text,
+        "citations": result.citations,
+        "understood_as": pack["understood_as"],
+        "mode": pack["mode"],
+        "generator": result.generator,
+        "stream_time": pack["stream_time"],
+        "warnings": result.warnings,
+    }
 
 
 @app.get("/property/{property_id}/neighborhood")

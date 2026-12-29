@@ -49,7 +49,6 @@ event simulator ──► Redpanda topic: raw-events
 ```
 
 Design decisions and tradeoffs: [docs/DESIGN.md](docs/DESIGN.md).
-Build plan: [docs/MILESTONES.md](docs/MILESTONES.md).
 
 ## Quickstart (MacBook Air friendly)
 
@@ -101,10 +100,37 @@ profile with MiniLM, locally. The first `make process` downloads the model
 
 This prints a context pack: vector search picks seed properties, traversal adds
 their owners' portfolios, neighborhood comps and price history, and every fact
-cites the `event_id` behind it. No answer is generated yet.
+cites the `event_id` behind it.
+
+## Ask
+
+With `make process` and `make serve` running on a filled graph:
+
+```bash
+make demo                                        # ask, inject a price cut, ask again
+make ask Q="Which LLCs have 5+ rentals in Ashburn?"
+curl -s localhost:8000/ask -H 'Content-Type: application/json' \
+  -d '{"question": "Who lowered their asking price this week?"}' | jq
+```
+
+`POST /ask` returns the answer, its citations (event IDs) and `understood_as`.
+
+- **Exact questions** (price cuts, a time window, LLC or person, `N+ rentals`,
+  an owner's name, a neighborhood or property type alongside these) are run as
+  graph queries, so the counts are complete. "This week" means the 7 days
+  before the newest event, not the wall clock.
+- **Other questions** use hybrid retrieval and say the matches are the closest
+  ones, not all of them.
+- The rules only know those phrasings. Check `understood_as`: a condition that
+  is missing from it was not applied.
+
+The generator is `mock` by default: deterministic, no model, $0.
+`GENERATOR_BACKEND=ollama make serve` lets a local model reword exact answers
+(`ollama pull llama3.2`, about 2.3 GB of memory while loaded). Its reply is
+discarded if the citations or dollar amounts do not match the evidence, but
+those checks cannot catch a wrongly worded claim. The `api` backend is a stub.
 
 ## Status
 
-Scaffold. Milestones in [docs/MILESTONES.md](docs/MILESTONES.md).
-Benchmarks and eval results land in `docs/RESULTS.md` as they are measured —
-no numbers in this README until they are real.
+In progress. Benchmarks and eval results land in `docs/RESULTS.md` as they are
+measured — no numbers in this README until they are real.
