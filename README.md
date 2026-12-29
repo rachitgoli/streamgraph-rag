@@ -70,6 +70,25 @@ If your database holds data from the earlier e-commerce version, reset it
 first (this deletes all local data): `docker compose down -v && make up`.
 
 
+## Query the graph
+
+With `make process`, `make serve` and `make simulate` running (interactive
+docs at http://localhost:8000/docs):
+
+| Endpoint | Returns |
+|---|---|
+| `GET /property/{id}/neighborhood?depth=2` | Property, owners, neighborhood, schools, listing agent, the owners' other properties |
+| `GET /owner/{id}/portfolio` | Current holdings, total value, total monthly rent |
+| `GET /neighborhood/{id}/buyers?kind=llc` | Who bought the most there in the last 180 days of stream time |
+
+```bash
+curl -s 'localhost:8000/neighborhood/hood-ashburn/buyers?kind=llc' | jq
+```
+
+Every edge and value carries the `event_id` that produced it. Traversal stops
+at neighborhoods, schools and agents so hubs don't pull in the whole graph,
+and `max_nodes` (default 100) caps the response; `truncated` says when it did.
+
 ## Status
 
 Scaffold. Milestones in [docs/MILESTONES.md](docs/MILESTONES.md).

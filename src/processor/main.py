@@ -12,10 +12,9 @@ import signal
 import sys
 from datetime import timedelta
 
+from src.config import DEFAULT_DATABASE_URL, database_url
 from src.processor.processor import DEFAULT_LATENESS, Processor
 from src.processor.store import LegacyData, PostgresStore
-
-DEFAULT_DATABASE_URL = "postgresql://streamgraph:streamgraph-local-only@localhost:5432/streamgraph"
 
 
 class KafkaDeadLetters:
@@ -71,7 +70,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dlq-topic", default="raw-events.dlq")
     parser.add_argument("--group", default="streamgraph-processor")
     parser.add_argument("--bootstrap", default=os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092"))
-    parser.add_argument("--database-url", default=os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL))
+    parser.add_argument("--database-url", default=database_url())
     parser.add_argument(
         "--allowed-lateness", type=float, default=DEFAULT_LATENESS.total_seconds(),
         help="seconds an event may trail the newest one before it is dead-lettered",
